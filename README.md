@@ -1,91 +1,93 @@
 # Telegram Antigravity Bridge
 
-一个 Go 写的 Telegram Bot Bridge，把 Google Antigravity 的 agent 能力接到 Telegram 里用。参考了 [telegram-codex-bridge](https://github.com/vruru/telegram_codex_bridge) 的架构。
+一个基于 Go 语言编写的 Telegram Bot Bridge，用于将 Google Antigravity AI Agent 助手的能力桥接到 Telegram 中。
 
-## 架构对比
+本仓库支持两种运行模式：
+1. **精简单文件模式 (`bot.go`)**：开箱即用，已处理并修复了 URL 编码等通信 Bug，适合快速测试。
+2. **完整框架模式 (`cmd/bridge/`)**：支持多会话管理（SQLite 存储）、多 Agent 编排、图片及文件附件处理等。
 
-| 组件 | Codex Bridge | Antigravity Bridge |
-|------|-------------|-------------------|
-| 后端 | Codex CLI / AppServer | Antigravity CLI / API |
-| 认证 | OpenAI API Key | Google OAuth / Service Account |
-| 会话管理 | SQLite + session_id | SQLite + project_id + thread_id |
-| 流式响应 | WebSocket JSON-RPC | HTTP SSE / gRPC |
-| 多 Agent | 单线程 | 支持 subagent orchestration |
+---
 
-## 核心差异
+## 架构与设计
 
-**Antigravity 没有本地 CLI 的 app-server 模式**，它有两种接入方式：
+本项目设计参考了 `telegram-codex-bridge` 的架构。由于 Antigravity CLI 的非交互模式采用命令行传参方式，本项目通过在后台调用 `agy --print "[prompt]"` 驱动 AI 进行逻辑推理与代码生成。
 
-1. **CLI 模式** — 调用 `antigravity` 命令行工具（类似 Codex CLI）
-2. **API 模式** — 直接调用 Google Antigravity API（需要 project setup）
-
-本项目优先实现 **CLI 模式**，因为：
-- 不需要额外配置 Google Cloud Project
-- 复用用户已登录的 Antigravity 环境
-- 与 Codex Bridge 的架构保持一致
+---
 
 ## 快速开始
 
+### 模式一：精简单文件模式 (`bot.go`)
+适用于快速测试。该模式默认直连硬编码的测试 Bot，或通过环境变量自定义 Token。
+
+#### 1. 编译
+使用本地 Go 编译器进行编译（如果 `go` 命令不在全局 PATH 中，可指定具体路径，例如 `/tmp/go/bin/go`）：
 ```bash
-# 1. 克隆
-git clone <repo>
-cd telegram-antigravity-bridge
-
-# 2. 配置
-cp .env.example .env
-# 编辑 .env 填入 TELEGRAM_BOT_TOKEN 和 ALLOWED_CHAT_IDS
-
-# 3. 运行
-go run ./cmd/bridge
+go build -o bot bot.go
 ```
+
+#### 2. 运行
+```bash
+# 默认使用内置硬编码 Token 运行
+./bot
+
+# 或者通过环境变量传入指定的 Bot Token
+TELEGRAM_BOT_TOKEN="your_bot_token" ./bot
+```
+
+#### 3. Systemd 后台持久化运行
+若希望在关闭终端后依然保持 Bot 活跃，推荐使用 Systemd 用户服务运行：
+```bash
+systemd-run --user --unit=telegram-antigravity-bot --property=WorkingDirectory=$(pwd) ./bot
+```
+* **查看运行状态**：`systemctl --user status telegram-antigravity-bot`
+* **查看实时日志**：`journalctl --user -u telegram-antigravity-bot -f`
+* **停止服务**：`systemctl --user stop telegram-antigravity-bot`
+
+---
+
+### 模式二：完整框架模式 (`cmd/bridge`)
+适用于生产或多用户、复杂会话场景。支持 SQLite 数据库进行会话及 Topic 映射。
+
+#### 1. 配置文件
+复制并配置环境变量：
+```bash
+cp .env.example .env
+```
+编辑 `.env` 文件，填入您的 Telegram Bot Token 及授权访问的 Chat ID：
+```env
+TELEGRAM_BOT_TOKEN=your_bot_token
+ALLOWED_CHAT_IDS=123456789
+```
+
+#### 2. 运行
+```bash
+go run ./cmd/bridge
+# 或者编译后运行
+go build -o bridge cmd/bridge/main.go
+./bridge
+```
+
+---
 
 ## 命令列表
 
+在 Telegram 对话框中，你可以使用以下命令与 Bot 进行互动：
+
 | 命令 | 说明 |
 |------|------|
-| `/help` | 查看帮助 |
-| `/where` | 查看当前 chat/topic ID |
-| `/status` | 查看当前绑定的 Antigravity 会话 |
-| `/new [prompt]` | 新建会话 |
-| `/archive` | 归档当前会话 |
-| `/threads` | 列出当前 chat 的所有会话 |
-| `/provider [cli\|api]` | 切换后端模式 |
-| `/model [模型名]` | 设置模型 |
-| `/project [project-id]` | 设置 Antigravity project |
+| `/start` | 启动 Bot 并建立连接 |
+| `/help` | 显示帮助菜单与可用命令 |
+| `/status` | 检查当前绑定及系统的 `agy` CLI 是否正常 |
+| `/where` | 获取当前对话的 Chat ID (用于配置允许访问的白名单) |
+| `/new [prompt]` | 启动一个新的 Antigravity 交互会话 |
 
-## 环境变量
+---
 
-```bash
-TELEGRAM_BOT_TOKEN=your_bot_token
-ALLOWED_CHAT_IDS=123456789,-1001234567890
-ANTIGRAVITY_WORKSPACE_ROOT=/home/user/antigravity-workspace
-ANTIGRAVITY_BINARY_PATH=/usr/local/bin/antigravity  # 可选，默认从 PATH 找
-ANTIGRAVITY_PROVIDER=cli  # cli 或 api
-ANTIGRAVITY_PROJECT_ID=  # API 模式需要
-GOOGLE_APPLICATION_CREDENTIALS=  # API 模式需要 service account JSON
-```
+## 依赖要求
 
-## 实现状态
-
-- [x] Telegram 消息接收与发送
-- [x] chat/topic → thread 绑定（SQLite）
-- [x] CLI 模式调用 Antigravity
-- [x] 流式状态反馈（处理中、思考中、工具调用）
-- [ ] API 模式（Google Antigravity API）
-- [ ] Subagent orchestration 支持
-- [ ] 图片/附件处理
-- [ ] 语音消息支持
-
-## 项目结构
-
-```
-telegram-antigravity-bridge/
-├── cmd/bridge/           # 主入口
-├── internal/
-│   ├── app/              # 消息编排
-│   ├── antigravity/      # Antigravity CLI/API 适配器
-│   ├── telegram/         # Telegram Bot API 封装
-│   ├── store/            # SQLite 存储
-│   └── config/           # 配置解析
-└── scripts/              # 构建脚本
-```
+* **Go 语言环境** (Go 1.18+)
+* 本机需安装并登录 **[Antigravity CLI](file:///home/desmond/.local/bin/agy)**：
+  ```bash
+  # 验证安装
+  agy --version
+  ```
