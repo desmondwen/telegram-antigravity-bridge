@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -73,10 +74,14 @@ func main() {
 		// 成功获取更新，重置重试计数
 		retryCount = 0
 
-		for _, update := range updates {
-			if update.Message != nil {
-				go handleMessage(update.Message)
+		if len(updates) == 0 {
+			time.Sleep(1 * time.Second)
+		} else {
+			for _, update := range updates {
 				offset = update.UpdateID + 1
+				if update.Message != nil {
+					go handleMessage(update.Message)
+				}
 			}
 		}
 	}
@@ -241,7 +246,7 @@ func handleMessage(msg *Message) {
 			caption = "描述这张图片"
 		}
 
-		reply := runAgy(fmt.Sprintf("分析图片: %s\n图片URL: %s", caption, photoURL))
+		reply := runAgy(chatID, fmt.Sprintf("分析图片: %s\n图片URL: %s", caption, photoURL))
 		sendMessage(chatID, reply)
 		return
 	}
@@ -257,7 +262,7 @@ func handleMessage(msg *Message) {
 
 		fileURL := fmt.Sprintf("https://api.telegram.org/file/bot%s/%s", token, file.FilePath)
 
-		reply := runAgy(fmt.Sprintf("分析文件: %s\n文件URL: %s", doc.FileName, fileURL))
+		reply := runAgy(chatID, fmt.Sprintf("分析文件: %s\n文件URL: %s", doc.FileName, fileURL))
 		sendMessage(chatID, reply)
 		return
 	}
@@ -275,8 +280,40 @@ func handleMessage(msg *Message) {
 	}
 
 	// 普通消息 -> 传给 agy
-	reply := runAgy(text)
+	reply := runAgy(chatID, text)
 	sendMessage(chatID, reply)
+}
+
+var (
+	activeCmds   = make(map[int64]*exec.Cmd)
+	activeCmdsMu sync.Mutex
+)
+
+func registerActiveCmd(chatID int64, cmd *exec.Cmd) {
+	activeCmdsMu.Lock()
+	defer activeCmdsMu.Unlock()
+	activeCmds[chatID] = cmd
+}
+
+func unregisterActiveCmd(chatID int64) {
+	activeCmdsMu.Lock()
+	defer activeCmdsMu.Unlock()
+	delete(activeCmds, chatID)
+}
+
+func stopActiveCmd(chatID int64) bool {
+	activeCmdsMu.Lock()
+	defer activeCmdsMu.Unlock()
+	cmd, exists := activeCmds[chatID]
+	if !exists || cmd == nil || cmd.Process == nil {
+		return false
+	}
+	err := cmd.Process.Kill()
+	if err != nil {
+		log.Printf("Failed to kill process: %v", err)
+		return false
+	}
+	return true
 }
 
 func handleCommand(chatID int64, text string) {
@@ -291,7 +328,7 @@ func handleCommand(chatID int64, text string) {
 	case "/start":
 		sendMessage(chatID, "🤖 Antigravity Bot 已连接\n\n发送消息即可与 Antigravity 对话\n发送 /help 查看命令")
 	case "/help":
-		sendMessage(chatID, "命令列表:\n/help - 帮助\n/where - 查看 ID\n/status - 状态\n/new - 新会话\n\n直接发送消息即可对话\n支持图片和文件上传")
+		sendMessage(chatID, "命令列表:\n/help - 帮助\n/where - 查看 ID\n/status - 状态\n/new [prompt] - 新会话\n/stop - 停止当前生成\n\n直接发送消息即可对话\n支持图片和文件上传")
 	case "/where":
 		sendMessage(chatID, fmt.Sprintf("Chat ID: %d", chatID))
 	case "/status":
@@ -303,17 +340,23 @@ func handleCommand(chatID int64, text string) {
 		sendMessage(chatID, "✅ Bot 运行正常\n✅ agy CLI 已安装\n\n可以开始对话了！")
 	case "/new":
 		if args != "" {
-			reply := runAgy(args)
+			reply := runAgy(chatID, args)
 			sendMessage(chatID, reply)
 		} else {
 			sendMessage(chatID, "新会话已创建。发送消息开始对话。")
+		}
+	case "/stop":
+		if stopActiveCmd(chatID) {
+			sendMessage(chatID, "🛑 已发送停止信号，正在终止生成...")
+		} else {
+			sendMessage(chatID, "⚠️ 当前没有正在运行的生成任务。")
 		}
 	default:
 		sendMessage(chatID, "未知命令: "+cmd)
 	}
 }
 
-func runAgy(prompt string) string {
+func runAgy(chatID int64, prompt string) string {
 	log.Printf("[runAgy] prompt=%q", prompt)
 	home, _ := os.UserHomeDir()
 	workspace := filepath.Join(home, "antigravity-workspace", "telegram")
@@ -323,9 +366,15 @@ func runAgy(prompt string) string {
 	cmd := exec.Command("agy", "--print", prompt)
 	cmd.Dir = workspace
 
+	registerActiveCmd(chatID, cmd)
+	defer unregisterActiveCmd(chatID)
+
 	output, err := cmd.CombinedOutput()
 	if err != nil {
 		log.Printf("[runAgy] error: %v, output: %s", err, string(output))
+		if strings.Contains(err.Error(), "signal: killed") || strings.Contains(err.Error(), "killed") {
+			return "🛑 已终止当前生成。"
+		}
 		return fmt.Sprintf("❌ Error: %v\n%s", err, string(output))
 	}
 
