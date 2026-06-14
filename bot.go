@@ -47,6 +47,23 @@ func main() {
 	// 删除 webhook
 	_, _ = apiCall("deleteWebhook", map[string]string{"drop_pending_updates": "true"})
 
+	// 注册 Bot 菜单命令
+	menuCommands := []map[string]string{
+		{"command": "start", "description": "Welcome message & help"},
+		{"command": "help", "description": "Show help and command list"},
+		{"command": "where", "description": "Get current Chat ID"},
+		{"command": "status", "description": "Check connection status"},
+		{"command": "new", "description": "Start a new chat session"},
+		{"command": "stop", "description": "Stop current response generation"},
+	}
+	cmdsJSON, _ := json.Marshal(menuCommands)
+	_, err = apiCall("setMyCommands", map[string]string{"commands": string(cmdsJSON)})
+	if err != nil {
+		log.Printf("Failed to set commands: %v", err)
+	} else {
+		log.Println("✅ Bot commands registered in Telegram menu")
+	}
+
 	// 使用长轮询，带错误重试
 	var offset int64 = 0
 	retryCount := 0
