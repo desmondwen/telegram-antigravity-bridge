@@ -1,0 +1,19 @@
+# Binaries and executables
+bot
+bin/
+*.exe
+*.dll
+*.so
+*.dylib
+
+# Logs
+*.log
+bot.log
+
+# Env files
+.env
+
+# Local workspace/IDE config
+.vscode/
+.idea/
+.DS_Store
