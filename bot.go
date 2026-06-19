@@ -10,99 +10,22 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 )
 
 const apiBase = "https://api.telegram.org/bot"
 
 var token string
-
-func main() {
-	token = os.Getenv("TELEGRAM_BOT_TOKEN")
-	if token == "" {
-		token = "8038173314:AAG4N9lU0WLmNA3fxbeUtT2-ibbn_BWhKFM"
-	}
-
-	// 测试连接
-	me, err := apiCall("getMe", nil)
-	if err != nil {
-		log.Panic(err)
-	}
-	
-	var username string
-	if result, ok := me["result"].(map[string]interface{}); ok {
-		if u, ok := result["username"].(string); ok {
-			username = u
-		}
-	}
-	log.Printf("Bot connected: @%s", username)
-
-	// 获取 webhook 信息
-	info, _ := apiCall("getWebhookInfo", nil)
-	log.Printf("Webhook info: %v", info)
-
-	// 删除 webhook
-	_, _ = apiCall("deleteWebhook", map[string]string{"drop_pending_updates": "true"})
-
-	// 注册 Bot 菜单命令
-	menuCommands := []map[string]string{
-		{"command": "start", "description": "Welcome message & help"},
-		{"command": "help", "description": "Show help and command list"},
-		{"command": "where", "description": "Get current Chat ID"},
-		{"command": "status", "description": "Check connection status"},
-		{"command": "new", "description": "Start a new chat session"},
-		{"command": "stop", "description": "Stop current response generation"},
-	}
-	cmdsJSON, _ := json.Marshal(menuCommands)
-	_, err = apiCall("setMyCommands", map[string]string{"commands": string(cmdsJSON)})
-	if err != nil {
-		log.Printf("Failed to set commands: %v", err)
-	} else {
-		log.Println("✅ Bot commands registered in Telegram menu")
-	}
-
-	// 使用长轮询，带错误重试
-	var offset int64 = 0
-	retryCount := 0
-
-	for {
-		updates, err := getUpdates(offset)
-		if err != nil {
-			retryCount++
-			log.Printf("get updates error (retry %d): %v", retryCount, err)
-
-			// 如果冲突持续，增加等待时间
-			waitTime := 5
-			if retryCount > 5 {
-				waitTime = 30
-			}
-			if retryCount > 10 {
-				log.Println("持续冲突，可能需要检查是否有其他 bot 实例在运行")
-				waitTime = 60
-			}
-
-			time.Sleep(time.Duration(waitTime) * time.Second)
-			continue
-		}
-
-		// 成功获取更新，重置重试计数
-		retryCount = 0
-
-		if len(updates) == 0 {
-			time.Sleep(1 * time.Second)
-		} else {
-			for _, update := range updates {
-				offset = update.UpdateID + 1
-				if update.Message != nil {
-					go handleMessage(update.Message)
-				}
-			}
-		}
-	}
+var allowedUserIDs = map[int64]bool{
+	920878775: true, // Whitelist user's Telegram ID
 }
+
+var sessionMap = make(map[int64]bool)
+var taskQueue = make(chan Task, 100)
+var ansiRegexp = regexp.MustCompile(`\x1b\[[0-9;]*[a-zA-Z]`)
 
 type Update struct {
 	UpdateID int64    `json:"update_id"`
@@ -143,6 +66,204 @@ type File struct {
 	FilePath string `json:"file_path"`
 }
 
+type Task struct {
+	ChatID    int64
+	MessageID int64
+	Text      string
+	Caption   string
+	Photo     []PhotoSize
+	Document  *Document
+	From      *User
+}
+
+func main() {
+	token = os.Getenv("TELEGRAM_BOT_TOKEN")
+	if token == "" {
+		token = "8038173314:AAG4N9lU0WLmNA3fxbeUtT2-ibbn_BWhKFM"
+	}
+
+	// Test connection
+	me, err := apiCall("getMe", nil)
+	if err != nil {
+		log.Panicf("getMe failed: %v", err)
+	}
+	
+	var username string
+	if result, ok := me["result"].(map[string]interface{}); ok {
+		if u, ok := result["username"].(string); ok {
+			username = u
+		}
+	}
+	log.Printf("Bot connected: @%s", username)
+
+	// Delete webhook
+	_, _ = apiCall("deleteWebhook", map[string]string{"drop_pending_updates": "true"})
+
+	// Start task worker
+	go worker()
+
+	var offset int64 = 0
+	retryCount := 0
+
+	for {
+		updates, err := getUpdates(offset)
+		if err != nil {
+			retryCount++
+			log.Printf("get updates error (retry %d): %v", retryCount, err)
+			waitTime := 5
+			if retryCount > 5 {
+				waitTime = 30
+			}
+			time.Sleep(time.Duration(waitTime) * time.Second)
+			continue
+		}
+
+		retryCount = 0
+		for _, update := range updates {
+			if update.Message != nil {
+				handleMessage(update.Message)
+				offset = update.UpdateID + 1
+			}
+		}
+	}
+}
+
+func worker() {
+	for task := range taskQueue {
+		processTask(task)
+	}
+}
+
+func handleMessage(msg *Message) {
+	chatID := msg.Chat.ID
+	if msg.From != nil && !allowedUserIDs[msg.From.ID] {
+		log.Printf("Ignored message from unauthorized user %d", msg.From.ID)
+		return
+	}
+
+	text := msg.Text
+	if strings.HasPrefix(text, "/") {
+		handleCommand(chatID, text)
+		return
+	}
+
+	// Enqueue the task
+	queueLen := len(taskQueue)
+	taskQueue <- Task{
+		ChatID:    chatID,
+		MessageID: msg.MessageID,
+		Text:      msg.Text,
+		Caption:   msg.Caption,
+		Photo:     msg.Photo,
+		Document:  msg.Document,
+		From:      msg.From,
+	}
+
+	if queueLen > 0 {
+		sendMessage(chatID, fmt.Sprintf("📥 *任务已加入队列*（当前排在第 %d 位）", queueLen))
+	}
+}
+
+func processTask(task Task) {
+	chatID := task.ChatID
+	prompt := task.Text
+
+	// Create tmp directory
+	tmpDir := filepath.Join("/home/desmond/telegram-antigravity-bridge", "tmp")
+	os.MkdirAll(tmpDir, 0755)
+
+	// Handle photo
+	if len(task.Photo) > 0 {
+		photo := task.Photo[len(task.Photo)-1]
+		localPath := filepath.Join(tmpDir, fmt.Sprintf("photo_%d.jpg", task.MessageID))
+		err := downloadTelegramFile(photo.FileID, localPath)
+		if err != nil {
+			sendMessage(chatID, "❌ 获取图片失败: "+err.Error())
+			return
+		}
+
+		caption := task.Caption
+		if caption == "" {
+			caption = "分析这张图片"
+		}
+		prompt = fmt.Sprintf("%s\n\n[图片文件已下载到本地: %s]", caption, localPath)
+	}
+
+	// Handle document
+	if task.Document != nil {
+		doc := task.Document
+		localPath := filepath.Join(tmpDir, doc.FileName)
+		err := downloadTelegramFile(doc.FileID, localPath)
+		if err != nil {
+			sendMessage(chatID, "❌ 获取文件失败: "+err.Error())
+			return
+		}
+
+		prompt = fmt.Sprintf("分析文件: %s\n\n[文件已下载到本地: %s]", doc.FileName, localPath)
+	}
+
+	if prompt == "" {
+		return
+	}
+
+	// 1. Send status message
+	statusMsgID := sendMessagePart(chatID, "⚡ **Antigravity 正在思考并执行任务...**")
+	if statusMsgID == 0 {
+		log.Println("Failed to send status message")
+		return
+	}
+
+	// 2. Start typing indicator loop
+	stopTyping := make(chan struct{})
+	go func() {
+		ticker := time.NewTicker(4 * time.Second)
+		defer ticker.Stop()
+		sendTyping(chatID)
+		for {
+			select {
+			case <-ticker.C:
+				sendTyping(chatID)
+			case <-stopTyping:
+				return
+			}
+		}
+	}()
+
+	// 3. Run agy CLI with streaming updates
+	reply, err := runAgyStream(chatID, prompt, func(currentOutput string) {
+		currentOutput = cleanReply(currentOutput)
+		if currentOutput != "" {
+			if len(currentOutput) > 3900 {
+				currentOutput = currentOutput[:3900] + "...\n\n*(内容过长，正在继续输出...)*"
+			}
+			editMessagePart(chatID, statusMsgID, currentOutput)
+		}
+	})
+
+	// 4. Stop typing indicator loop
+	close(stopTyping)
+
+	// 5. Clean up response
+	reply = cleanReply(reply)
+
+	if reply == "" {
+		if err != nil {
+			editMessagePart(chatID, statusMsgID, fmt.Sprintf("❌ **执行出错：**\n%s", err.Error()))
+		} else {
+			editMessagePart(chatID, statusMsgID, "🤔 **Antigravity 没有返回内容。**")
+		}
+		return
+	}
+
+	// 6. Send the reply (edit status message or split if too long)
+	if len(reply) < 4000 {
+		editMessagePart(chatID, statusMsgID, reply)
+	} else {
+		editMessagePart(chatID, statusMsgID, "✅ **任务处理完成，回复内容如下：**")
+		sendMessage(chatID, reply)
+	}
+}
+
 func getUpdates(offset int64) ([]Update, error) {
 	params := map[string]string{
 		"offset":  strconv.FormatInt(offset, 10),
@@ -155,7 +276,7 @@ func getUpdates(offset int64) ([]Update, error) {
 		return nil, err
 	}
 
-	ok := result["ok"].(bool)
+	ok, _ := result["ok"].(bool)
 	if !ok {
 		return nil, fmt.Errorf("API error: %v", result)
 	}
@@ -168,21 +289,15 @@ func getUpdates(offset int64) ([]Update, error) {
 
 func apiCall(method string, params map[string]string) (map[string]interface{}, error) {
 	apiURL := apiBase + token + "/" + method
-
-	if params == nil {
-		params = map[string]string{}
+	
+	formData := url.Values{}
+	if params != nil {
+		for k, v := range params {
+			formData.Set(k, v)
+		}
 	}
 
-	query := url.Values{}
-	for k, v := range params {
-		query.Set(k, v)
-	}
-
-	if len(params) > 0 {
-		apiURL += "?" + query.Encode()
-	}
-
-	resp, err := http.Get(apiURL)
+	resp, err := http.PostForm(apiURL, formData)
 	if err != nil {
 		return nil, err
 	}
@@ -200,31 +315,68 @@ func apiCall(method string, params map[string]string) (map[string]interface{}, e
 
 func sendMessage(chatID int64, text string) {
 	const maxLen = 4000
-
 	for len(text) > maxLen {
 		sendMessagePart(chatID, text[:maxLen])
 		text = text[maxLen:]
 	}
-
 	sendMessagePart(chatID, text)
 }
 
-func sendMessagePart(chatID int64, text string) {
-	text = strings.ReplaceAll(text, "\r", "")
+func sendMessagePart(chatID int64, text string) int64 {
+	htmlText := markdownToHTML(text)
+	params := map[string]string{
+		"chat_id":    strconv.FormatInt(chatID, 10),
+		"text":       htmlText,
+		"parse_mode": "HTML",
+	}
+	res, err := apiCall("sendMessage", params)
+	if err != nil || res["ok"] == false {
+		log.Printf("send HTML error (falling back to plain text): %v, res: %v", err, res)
+		params["text"] = text
+		delete(params, "parse_mode")
+		res, err = apiCall("sendMessage", params)
+		if err != nil {
+			log.Printf("send plain text error: %v", err)
+			return 0
+		}
+	}
 	
+	if result, ok := res["result"].(map[string]interface{}); ok {
+		if id, ok := result["message_id"].(float64); ok {
+			return int64(id)
+		}
+	}
+	return 0
+}
+
+func editMessagePart(chatID int64, messageID int64, text string) bool {
+	htmlText := markdownToHTML(text)
+	params := map[string]string{
+		"chat_id":    strconv.FormatInt(chatID, 10),
+		"message_id": strconv.FormatInt(messageID, 10),
+		"text":       htmlText,
+		"parse_mode": "HTML",
+	}
+	res, err := apiCall("editMessageText", params)
+	if err != nil || res["ok"] == false {
+		log.Printf("edit HTML error (falling back to plain text): %v, res: %v", err, res)
+		params["text"] = text
+		delete(params, "parse_mode")
+		res, err = apiCall("editMessageText", params)
+		if err != nil {
+			log.Printf("edit plain text error: %v", err)
+			return false
+		}
+	}
+	return true
+}
+
+func sendTyping(chatID int64) {
 	params := map[string]string{
 		"chat_id": strconv.FormatInt(chatID, 10),
-		"text":    text,
+		"action":  "typing",
 	}
-
-	result, err := apiCall("sendMessage", params)
-	if err != nil {
-		log.Printf("sendMessage error: %v", err)
-		return
-	}
-	if ok, _ := result["ok"].(bool); !ok {
-		log.Printf("sendMessage API error: %v", result)
-	}
+	_, _ = apiCall("sendChatAction", params)
 }
 
 func getFile(fileID string) (*File, error) {
@@ -243,163 +395,268 @@ func getFile(fileID string) (*File, error) {
 	return &file, err
 }
 
-func handleMessage(msg *Message) {
-	chatID := msg.Chat.ID
-	log.Printf("[handleMessage] chatID=%d, text=%q", chatID, msg.Text)
-
-	// 处理图片
-	if len(msg.Photo) > 0 {
-		photo := msg.Photo[len(msg.Photo)-1]
-		file, err := getFile(photo.FileID)
-		if err != nil {
-			sendMessage(chatID, "❌ 获取图片失败")
-			return
-		}
-
-		photoURL := fmt.Sprintf("https://api.telegram.org/file/bot%s/%s", token, file.FilePath)
-
-		caption := msg.Caption
-		if caption == "" {
-			caption = "描述这张图片"
-		}
-
-		reply := runAgy(chatID, fmt.Sprintf("分析图片: %s\n图片URL: %s", caption, photoURL))
-		sendMessage(chatID, reply)
-		return
-	}
-
-	// 处理文档/文件
-	if msg.Document != nil {
-		doc := msg.Document
-		file, err := getFile(doc.FileID)
-		if err != nil {
-			sendMessage(chatID, "❌ 获取文件失败")
-			return
-		}
-
-		fileURL := fmt.Sprintf("https://api.telegram.org/file/bot%s/%s", token, file.FilePath)
-
-		reply := runAgy(chatID, fmt.Sprintf("分析文件: %s\n文件URL: %s", doc.FileName, fileURL))
-		sendMessage(chatID, reply)
-		return
-	}
-
-	// 处理文本消息
-	text := msg.Text
-	if text == "" {
-		return
-	}
-
-	// 处理命令
-	if strings.HasPrefix(text, "/") {
-		handleCommand(chatID, text)
-		return
-	}
-
-	// 普通消息 -> 传给 agy
-	reply := runAgy(chatID, text)
-	sendMessage(chatID, reply)
-}
-
-var (
-	activeCmds   = make(map[int64]*exec.Cmd)
-	activeCmdsMu sync.Mutex
-)
-
-func registerActiveCmd(chatID int64, cmd *exec.Cmd) {
-	activeCmdsMu.Lock()
-	defer activeCmdsMu.Unlock()
-	activeCmds[chatID] = cmd
-}
-
-func unregisterActiveCmd(chatID int64) {
-	activeCmdsMu.Lock()
-	defer activeCmdsMu.Unlock()
-	delete(activeCmds, chatID)
-}
-
-func stopActiveCmd(chatID int64) bool {
-	activeCmdsMu.Lock()
-	defer activeCmdsMu.Unlock()
-	cmd, exists := activeCmds[chatID]
-	if !exists || cmd == nil || cmd.Process == nil {
-		return false
-	}
-	err := cmd.Process.Kill()
-	if err != nil {
-		log.Printf("Failed to kill process: %v", err)
-		return false
-	}
-	return true
-}
-
 func handleCommand(chatID int64, text string) {
 	parts := strings.SplitN(text, " ", 2)
 	cmd := parts[0]
-	args := ""
-	if len(parts) > 1 {
-		args = parts[1]
-	}
 
 	switch cmd {
 	case "/start":
-		sendMessage(chatID, "🤖 Antigravity Bot 已连接\n\n发送消息即可与 Antigravity 对话\n发送 /help 查看命令")
+		startText := "🤖 *Antigravity Telegram Bridge 已就绪*\n\n"
+		startText += "你可以直接在此发送任何编程问题或指令，我将通过本地的 *Antigravity AI Agent* 为你进行分析和编写代码。\n\n"
+		startText += "📎 *支持的功能：*\n"
+		startText += "• 💬 直接发送文本进行对话与编写代码\n"
+		startText += "• 🖼️ 发送图片（如 UI 截图）并附带说明\n"
+		startText += "• 📄 发送文档/文件让 AI 进行读取分析\n\n"
+		startText += "🧭 *可用指令：*\n"
+		startText += "• /new - 开启新的会话上下文\n"
+		startText += "• /status - 检查运行状态与 CLI 版本\n"
+		startText += "• /help - 查看指令帮助"
+		sendMessage(chatID, startText)
 	case "/help":
-		sendMessage(chatID, "命令列表:\n/help - 帮助\n/where - 查看 ID\n/status - 状态\n/new [prompt] - 新会话\n/stop - 停止当前生成\n\n直接发送消息即可对话\n支持图片和文件上传")
+		helpText := "🧭 *Antigravity 机器人指令帮助*\n\n"
+		helpText += "• */start* - 欢迎信息与功能介绍\n"
+		helpText += "• */new* - 开启全新会话\n"
+		helpText += "• */status* - 检查运行状态与 CLI 版本\n"
+		helpText += "• */where* - 获取当前对话的 Chat ID\n"
+		helpText += "• */help* - 显示本帮助菜单\n\n"
+		helpText += "💡 _提示：无需任何前缀，直接输入你的编程问题即可开始 pair programming！_"
+		sendMessage(chatID, helpText)
 	case "/where":
-		sendMessage(chatID, fmt.Sprintf("Chat ID: %d", chatID))
+		sendMessage(chatID, fmt.Sprintf("Chat ID: `%d`", chatID))
 	case "/status":
 		_, err := exec.LookPath("agy")
+		statusText := "ℹ️ *Antigravity Telegram Bridge 状态*\n\n"
+		statusText += "🤖 *机器人连接*: ✅ 正常\n"
 		if err != nil {
-			sendMessage(chatID, "❌ agy CLI 未安装\n运行: curl -fsSL https://antigravity.google/cli/install.sh | bash")
-			return
+			statusText += "💻 *Antigravity CLI*: ❌ 未安装\n\n_请运行以下命令进行安装：_\n`curl -fsSL https://antigravity.google/cli/install.sh | bash`"
+		} else {
+			statusText += "💻 *Antigravity CLI*: ✅ 已就绪\n"
+			cmd := exec.Command("agy", "--version")
+			out, err := cmd.CombinedOutput()
+			if err == nil {
+				version := strings.TrimSpace(string(out))
+				statusText += fmt.Sprintf("🏷️ *版本*: `%s`\n", version)
+			}
+			
+			queueLen := len(taskQueue)
+			statusText += fmt.Sprintf("📥 *等待队列*: `%d` 个任务\n", queueLen)
+			
+			if sessionMap[chatID] {
+				statusText += "🔄 *会话上下文*: 🔴 持续中 (使用 /new 重置)\n"
+			} else {
+				statusText += "🔄 *会话上下文*: ⚪ 新会话\n"
+			}
+			
+			statusText += "\n🎉 *系统已就绪，直接发送消息即可开始对话！*"
 		}
-		sendMessage(chatID, "✅ Bot 运行正常\n✅ agy CLI 已安装\n\n可以开始对话了！")
+		sendMessage(chatID, statusText)
 	case "/new":
-		if args != "" {
-			reply := runAgy(chatID, args)
-			sendMessage(chatID, reply)
-		} else {
-			sendMessage(chatID, "新会话已创建。发送消息开始对话。")
-		}
-	case "/stop":
-		if stopActiveCmd(chatID) {
-			sendMessage(chatID, "🛑 已发送停止信号，正在终止生成...")
-		} else {
-			sendMessage(chatID, "⚠️ 当前没有正在运行的生成任务。")
-		}
+		sessionMap[chatID] = false
+		sendMessage(chatID, "🆕 *新会话已创建，已重置对话上下文。*")
 	default:
 		sendMessage(chatID, "未知命令: "+cmd)
 	}
 }
 
-func runAgy(chatID int64, prompt string) string {
-	log.Printf("[runAgy] prompt=%q", prompt)
+func runAgyStream(chatID int64, prompt string, onChunk func(string)) (string, error) {
 	home, _ := os.UserHomeDir()
-	workspace := filepath.Join(home, "antigravity-workspace", "telegram")
-	os.MkdirAll(workspace, 0755)
+	workspace := home
 
-	// agy 正确用法: --print 用于非交互模式
-	cmd := exec.Command("agy", "--print", prompt)
+	var cmd *exec.Cmd
+	if sessionMap[chatID] {
+		cmd = exec.Command("agy", "--continue", "--dangerously-skip-permissions", "--print", prompt)
+	} else {
+		cmd = exec.Command("agy", "--dangerously-skip-permissions", "--print", prompt)
+		sessionMap[chatID] = true
+	}
 	cmd.Dir = workspace
 
-	registerActiveCmd(chatID, cmd)
-	defer unregisterActiveCmd(chatID)
-
-	output, err := cmd.CombinedOutput()
+	stdout, err := cmd.StdoutPipe()
 	if err != nil {
-		log.Printf("[runAgy] error: %v, output: %s", err, string(output))
-		if strings.Contains(err.Error(), "signal: killed") || strings.Contains(err.Error(), "killed") {
-			return "🛑 已终止当前生成。"
+		return "", err
+	}
+	cmd.Stderr = cmd.Stdout // Redirect stderr to stdout to capture everything
+
+	if err := cmd.Start(); err != nil {
+		return "", err
+	}
+
+	var fullOutput strings.Builder
+	buf := make([]byte, 2048)
+	lastUpdate := time.Now()
+
+	for {
+		n, err := stdout.Read(buf)
+		if n > 0 {
+			chunk := string(buf[:n])
+			fullOutput.WriteString(chunk)
+
+			// Limit message updates to at most once every 2 seconds to respect Telegram API limits
+			if time.Since(lastUpdate) > 2000*time.Millisecond {
+				onChunk(fullOutput.String())
+				lastUpdate = time.Now()
+			}
 		}
-		return fmt.Sprintf("❌ Error: %v\n%s", err, string(output))
+		if err != nil {
+			break
+		}
 	}
 
-	result := strings.TrimSpace(string(output))
-	log.Printf("[runAgy] success, result length: %d", len(result))
-	if result == "" {
-		return "🤔 Antigravity 没有返回内容"
+	if err := cmd.Wait(); err != nil {
+		return fullOutput.String(), err
 	}
 
-	return result
+	return fullOutput.String(), nil
+}
+
+func cleanReply(reply string) string {
+	reply = ansiRegexp.ReplaceAllString(reply, "")
+	return strings.TrimSpace(reply)
+}
+
+var (
+	boldRegexp   = regexp.MustCompile(`\*\*(.*?)\*\*`)
+	italicRegexp = regexp.MustCompile(`\*(.*?)\*`)
+	codeRegexp   = regexp.MustCompile("`(.*?)`")
+	linkRegexp   = regexp.MustCompile(`\[(.*?)\]\((https?://.*?)\)`)
+)
+
+func escapeHTML(text string) string {
+	r := strings.NewReplacer(
+		"&", "&amp;",
+		"<", "&lt;",
+		">", "&gt;",
+	)
+	return r.Replace(text)
+}
+
+func processInlineHTML(line string) string {
+	line = linkRegexp.ReplaceAllString(line, `<a href="$2">$1</a>`)
+	line = boldRegexp.ReplaceAllString(line, `<b>$1</b>`)
+	line = italicRegexp.ReplaceAllString(line, `<i>$1</i>`)
+	line = codeRegexp.ReplaceAllString(line, `<code>$1</code>`)
+	return line
+}
+
+func markdownToHTML(md string) string {
+	md = escapeHTML(md)
+
+	lines := strings.Split(md, "\n")
+	var result []string
+	inCodeBlock := false
+	inBlockquote := false
+	inTable := false
+	var tableLines []string
+
+	for _, line := range lines {
+		trimmed := strings.TrimSpace(line)
+		if strings.HasPrefix(trimmed, "```") {
+			if inCodeBlock {
+				result = append(result, "</code></pre>")
+				inCodeBlock = false
+			} else {
+				lang := strings.TrimSpace(strings.TrimPrefix(trimmed, "```"))
+				if lang != "" {
+					result = append(result, fmt.Sprintf("<pre><code class=\"language-%s\">", lang))
+				} else {
+					result = append(result, "<pre><code>")
+				}
+				inCodeBlock = true
+			}
+			continue
+		}
+
+		if inCodeBlock {
+			result = append(result, line)
+			continue
+		}
+
+		isTableLine := strings.Contains(line, "|")
+		if isTableLine {
+			if !inTable {
+				inTable = true
+				tableLines = []string{line}
+			} else {
+				tableLines = append(tableLines, line)
+			}
+			continue
+		} else {
+			if inTable {
+				result = append(result, "<pre><code>"+strings.Join(tableLines, "\n")+"</code></pre>")
+				inTable = false
+				tableLines = nil
+			}
+		}
+
+		if strings.HasPrefix(line, "> ") {
+			content := line[2:]
+			if !inBlockquote {
+				result = append(result, "<blockquote>"+content)
+				inBlockquote = true
+			} else {
+				result = append(result, content)
+			}
+			continue
+		} else {
+			if inBlockquote {
+				if len(result) > 0 {
+					result[len(result)-1] = result[len(result)-1] + "</blockquote>"
+				}
+				inBlockquote = false
+			}
+		}
+
+		if strings.HasPrefix(line, "#") {
+			level := 0
+			for level < len(line) && line[level] == '#' {
+				level++
+			}
+			if level > 0 && level < len(line) && line[level] == ' ' {
+				headerText := line[level+1:]
+				line = "<b>" + headerText + "</b>"
+			}
+		}
+
+		line = processInlineHTML(line)
+		result = append(result, line)
+	}
+
+	if inTable && len(tableLines) > 0 {
+		result = append(result, "<pre><code>"+strings.Join(tableLines, "\n")+"</code></pre>")
+	}
+	if inBlockquote && len(result) > 0 {
+		result[len(result)-1] = result[len(result)-1] + "</blockquote>"
+	}
+	if inCodeBlock {
+		result = append(result, "</code></pre>")
+	}
+
+	return strings.Join(result, "\n")
+}
+
+func downloadTelegramFile(fileID string, destPath string) error {
+	file, err := getFile(fileID)
+	if err != nil {
+		return err
+	}
+
+	fileURL := fmt.Sprintf("https://api.telegram.org/file/bot%s/%s", token, file.FilePath)
+	resp, err := http.Get(fileURL)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("bad status: %s", resp.Status)
+	}
+
+	out, err := os.Create(destPath)
+	if err != nil {
+		return err
+	}
+	defer out.Close()
+
+	_, err = io.Copy(out, resp.Body)
+	return err
 }
